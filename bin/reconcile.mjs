@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * stripe-1099k-reconcile — Zero-dependency local CLI.
- * Reconciles Stripe, Shopify Payments, and PayPal CSV exports against bank deposits
- * and IRS Form 1099-K Box 1a using exact integer-cent double-entry accounting.
+ * Reconciles Stripe, Shopify Payments, PayPal, and Amazon Seller Central Flat File V2 TSV exports
+ * against bank deposits and IRS Form 1099-K Box 1a using exact integer-cent double-entry accounting.
  */
 
 import fs from 'node:fs';
@@ -37,7 +37,7 @@ export function parseCents(raw) {
 }
 
 function normDate(raw, order = 'mdy') {
-  const s = String(raw || '').trim().split(/\s+/)[0].replace(/,/g, '');
+  const s = String(raw || '').trim().split(/[T\s]+/)[0].replace(/,/g, '');
   let m;
   if ((m = s.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})$/))) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
   if ((m = s.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})$/))) {
@@ -94,37 +94,98 @@ function classifyKind(rawType, desc, grossCents) {
   return grossCents < 0 ? 'refund' : 'sale';
 }
 
+function isAmazonV2(headers) {
+  const j = headers.join(' ').toLowerCase();
+  return j.includes('settlement-id') && j.includes('amount-type') && j.includes('amount-description') && j.includes('total-amount');
+}
+
+function parseAmazonV2Txs(pRows, dateOrder) {
+  const h = pRows[0];
+  const col = (name) => colIdx(h, [new RegExp(`^${name.replace(/-/g, '\\-')}$`)]);
+  const c = {
+    sid: col('settlement-id'), end: col('settlement-end-date'), dep: col('deposit-date'),
+    tot: col('total-amount'), txType: col('transaction-type'), orderId: col('order-id'),
+    adjId: col('adjustment-id'), amtType: col('amount-type'), amtDesc: col('amount-description'),
+    amt: col('amount'), posted: col('posted-date'), postedDt: col('posted-date-time'),
+  };
+  const txs = []; let fallbackDate = ''; let sid = '';
+  for (let r = 1; r < pRows.length; r++) {
+    const row = pRows[r];
+    if (!row || !row.some((x) => String(x || '').trim())) continue;
+    const rSid = c.sid !== -1 ? String(row[c.sid] || '').trim() : '';
+    if (rSid && !sid) sid = rSid;
+    const rawTot = c.tot !== -1 ? parseCents(row[c.tot]) : null;
+    const rawType = c.txType !== -1 ? String(row[c.txType] || '').trim() : '';
+    const at = c.amtType !== -1 ? String(row[c.amtType] || '').trim() : '';
+    const ad = c.amtDesc !== -1 ? String(row[c.amtDesc] || '').trim() : '';
+    const rawAmt = c.amt !== -1 ? parseCents(row[c.amt]) : null;
+    const dDep = c.dep !== -1 ? normDate(row[c.dep] || '', dateOrder) : '';
+    const dEnd = c.end !== -1 ? normDate(row[c.end] || '', dateOrder) : '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dDep)) fallbackDate = dDep;
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(dEnd) && !fallbackDate) fallbackDate = dEnd;
+    if (rawTot != null && rawAmt == null && !rawType) {
+      const pDate = /^\d{4}-\d{2}-\d{2}$/.test(dDep) ? dDep : (dEnd || fallbackDate);
+      if (pDate) txs.push({ id: rSid || sid || `AMZ-PO-${r}`, date: pDate, kind: 'payout', desc: `Amazon Settlement ${rSid || sid}`.trim(), grossCents: -Math.abs(rawTot), feeCents: 0, netCents: -Math.abs(rawTot) });
+      continue;
+    }
+    if (rawAmt == null) continue;
+    const date = normDate((c.posted !== -1 && row[c.posted]) || (c.postedDt !== -1 && row[c.postedDt]) || (c.end !== -1 && row[c.end]) || fallbackDate, dateOrder) || fallbackDate;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    const tl = rawType.toLowerCase(); const atl = at.toLowerCase(); const adl = ad.toLowerCase();
+    let kind = 'adjustment'; let grossCents = rawAmt; let feeCents = 0;
+    if (/refund/.test(tl)) {
+      if (rawAmt < 0 && /itemfees|servicefee|advertising/.test(atl)) { kind = 'fee_only'; grossCents = 0; feeCents = rawAmt; }
+      else if (rawAmt < 0 && !/withheldtax|marketplacefacilitator/.test(`${atl} ${adl}`)) kind = 'refund';
+    } else if (/chargeback|guarantee|a-?to-?z/.test(tl)) {
+      kind = rawAmt < 0 ? 'chargeback' : 'adjustment';
+    } else if (/itemfees|servicefee|cost of advertising/.test(`${atl} ${tl}`) && !/reserve/.test(adl)) {
+      if (rawAmt < 0) { kind = 'fee_only'; grossCents = 0; feeCents = rawAmt; }
+    } else if (/itemprice|promotion/.test(atl) && /order/.test(tl)) {
+      kind = 'sale';
+    } else if (/other-transaction/.test(tl) && rawAmt < 0 && !/reserve|tax/.test(`${adl} ${atl}`)) {
+      kind = 'fee_only'; grossCents = 0; feeCents = rawAmt;
+    }
+    txs.push({ id: (c.orderId !== -1 && row[c.orderId]) || (c.adjId !== -1 && row[c.adjId]) || `AMZ-${r}`, date, kind, desc: ad || at || rawType, grossCents, feeCents, netCents: rawAmt });
+  }
+  return txs;
+}
+
 export function reconcileCsvTexts({ processorText, bankText = '', box1aGrossCents = null, dateOrder = 'mdy', matchWindowDays = 5 }) {
   const pRows = parseCsv(processorText);
   if (pRows.length < 2) throw new Error('Processor CSV has fewer than 2 rows.');
   const h = pRows[0];
-  const mDate = colIdx(h, [/^created\s*\(utc\)$/, /^created$/, /^transaction\s*date$/, /\bdate\b/]);
-  const mType = colIdx(h, [/^reporting_category$/, /^type$/, /^transaction\s*type$/]);
-  const mDesc = colIdx(h, [/^description$/, /^name$/, /^order$/, /^memo$/]);
-  const mGross = colIdx(h, [/^gross$/, /^amount$/, /^total$/]);
-  const mFee = colIdx(h, [/^fee$/, /^fees$/, /^processing\s*fee$/]);
-  const mNet = colIdx(h, [/^net$/, /^net\s*amount$/]);
-  const mStatus = colIdx(h, [/^status$/]);
-  const mId = colIdx(h, [/^id$/, /^transaction\s*id$/]);
-  if (mDate === -1 || (mGross === -1 && mNet === -1)) throw new Error('Missing Date or Gross/Amount/Net column.');
+  let txs;
+  if (isAmazonV2(h)) {
+    txs = parseAmazonV2Txs(pRows, dateOrder);
+  } else {
+    const mDate = colIdx(h, [/^created\s*\(utc\)$/, /^created$/, /^transaction\s*date$/, /\bdate\b/]);
+    const mType = colIdx(h, [/^reporting_category$/, /^type$/, /^transaction\s*type$/]);
+    const mDesc = colIdx(h, [/^description$/, /^name$/, /^order$/, /^memo$/]);
+    const mGross = colIdx(h, [/^gross$/, /^amount$/, /^total$/]);
+    const mFee = colIdx(h, [/^fee$/, /^fees$/, /^processing\s*fee$/]);
+    const mNet = colIdx(h, [/^net$/, /^net\s*amount$/]);
+    const mStatus = colIdx(h, [/^status$/]);
+    const mId = colIdx(h, [/^id$/, /^transaction\s*id$/]);
+    if (mDate === -1 || (mGross === -1 && mNet === -1)) throw new Error('Missing Date or Gross/Amount/Net column.');
 
-  const txs = [];
-  for (let r = 1; r < pRows.length; r++) {
-    const c = pRows[r];
-    if (mStatus !== -1 && /denied|failed|canceled|cancelled|void/i.test(c[mStatus] || '')) continue;
-    const date = normDate(c[mDate] || '', dateOrder);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
-    const rawGross = mGross !== -1 ? parseCents(c[mGross]) : null;
-    const rawFee = mFee !== -1 ? (parseCents(c[mFee]) ?? 0) : 0;
-    const rawNet = mNet !== -1 ? parseCents(c[mNet]) : null;
-    let grossCents = rawGross ?? (rawNet != null ? rawNet + Math.abs(rawFee) : null);
-    if (grossCents == null) continue;
-    let feeCents = rawFee === 0 ? 0 : -Math.abs(rawFee);
-    let netCents = rawNet ?? (grossCents + feeCents);
-    const kind = classifyKind(mType !== -1 ? c[mType] : '', mDesc !== -1 ? c[mDesc] : '', grossCents);
-    if (kind === 'payout' && grossCents > 0) { grossCents = -grossCents; netCents = -Math.abs(netCents); }
-    else if (kind === 'fee_only' && grossCents < 0 && feeCents === 0) { feeCents = grossCents; grossCents = 0; }
-    txs.push({ id: mId !== -1 && c[mId] ? c[mId] : `TX-${r}`, date, kind, desc: mDesc !== -1 ? c[mDesc] || '' : '', grossCents, feeCents, netCents });
+    txs = [];
+    for (let r = 1; r < pRows.length; r++) {
+      const c = pRows[r];
+      if (mStatus !== -1 && /denied|failed|canceled|cancelled|void/i.test(c[mStatus] || '')) continue;
+      const date = normDate(c[mDate] || '', dateOrder);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      const rawGross = mGross !== -1 ? parseCents(c[mGross]) : null;
+      const rawFee = mFee !== -1 ? (parseCents(c[mFee]) ?? 0) : 0;
+      const rawNet = mNet !== -1 ? parseCents(c[mNet]) : null;
+      let grossCents = rawGross ?? (rawNet != null ? rawNet + Math.abs(rawFee) : null);
+      if (grossCents == null) continue;
+      let feeCents = rawFee === 0 ? 0 : -Math.abs(rawFee);
+      let netCents = rawNet ?? (grossCents + feeCents);
+      const kind = classifyKind(mType !== -1 ? c[mType] : '', mDesc !== -1 ? c[mDesc] : '', grossCents);
+      if (kind === 'payout' && grossCents > 0) { grossCents = -grossCents; netCents = -Math.abs(netCents); }
+      else if (kind === 'fee_only' && grossCents < 0 && feeCents === 0) { feeCents = grossCents; grossCents = 0; }
+      txs.push({ id: mId !== -1 && c[mId] ? c[mId] : `TX-${r}`, date, kind, desc: mDesc !== -1 ? c[mDesc] || '' : '', grossCents, feeCents, netCents });
+    }
   }
 
   let gross = 0; let refunds = 0; let chargebacks = 0; let fees = 0; let adj = 0; let payouts = 0;
