@@ -1,6 +1,6 @@
 # stripe-1099k-reconcile
 
-Zero-dependency local CLI that reconciles **Stripe**, **Shopify Payments**, and **PayPal** CSV exports against bank deposits and **IRS Form 1099-K Box 1a** using exact **integer-cent double-entry accounting** (`Debits = Credits`, `$0.00` residual).
+Zero-dependency local CLI that reconciles **Stripe**, **Shopify Payments**, **PayPal**, and **Amazon Seller Central Flat File V2 (TSV)** exports against bank deposits and **IRS Form 1099-K Box 1a** using exact **integer-cent double-entry accounting** (`Debits = Credits`, `$0.00` residual).
 
 **Zero uploads. Zero store OAuth. Runs 100% offline in Node 18+.**
 
@@ -20,6 +20,7 @@ node bin/reconcile.mjs --json --bank checking.csv --box1a 7990.00 stripe.csv
 
 What it outputs:
 - Exact Gross Sales, Refunds, Chargebacks, Fees, Expected Net, Payouts Sent, and In-Transit Reserve Delta
+- **Amazon Settlement V2 TSV**: handles `MarketplaceFacilitatorTax` withheld, FBA/commission fees, fee refunds, and reserve adjustments sign-safely with `$0.00` residual
 - Conservation-proof balanced Clearing Account Journal Entry (`Debits = Credits`, `$0.00` residual)
 - Payout-to-Bank settlement matching (`-1/+5` days) flagging Dec 30 → Jan 3 in-transit transfers and non-processor bank wires
 - Form 1099-K Box 1a variance check
