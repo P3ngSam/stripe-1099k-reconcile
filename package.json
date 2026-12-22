@@ -1,0 +1,30 @@
+{
+  "name": "stripe-1099k-reconcile",
+  "version": "1.0.0",
+  "description": "Zero-dependency local CLI that reconciles Stripe, Shopify Payments, and PayPal CSV exports against bank deposits and IRS Form 1099-K Box 1a with integer-cent conservation proofs and balanced clearing journal entries.",
+  "type": "module",
+  "bin": {
+    "stripe-1099k-reconcile": "./bin/reconcile.mjs"
+  },
+  "scripts": {
+    "test": "node test/reconcile.test.mjs"
+  },
+  "keywords": [
+    "1099-k",
+    "stripe",
+    "shopify",
+    "paypal",
+    "reconciliation",
+    "quickbooks",
+    "xero",
+    "bookkeeping",
+    "accounting",
+    "offline",
+    "cli"
+  ],
+  "author": "P3ngSam (https://localstatement.p3ngsam.com/reconcile/)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}
